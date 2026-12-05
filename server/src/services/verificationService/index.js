@@ -124,17 +124,7 @@ function refreshSocketIdentityFlags(socket) {
 function identifySocket(socket, payload = {}) {
   if (!socket) throw new Error('Socket required');
 
-  /*
-    Personal audio percentages travel with portable browser identity but are not
-    identity database state. Keeping the raw object on this connection lets the
-    audio service apply its current permission and range policy after canonical
-    identity resolution, including during handshake authentication.
-  */
   socket.data = socket.data || {};
-  socket.data.audioAdjustments = payload?.audioAdjustments && typeof payload.audioAdjustments === 'object'
-    ? { ...payload.audioAdjustments }
-    : {};
-
   const incomingNickname = sanitizeNickname(payload.nickname);
   if (incomingNickname) {
     try {
@@ -658,8 +648,11 @@ roleEvents.on('change', ({ socket }) => {
   }
 });
 
-identityEvents.on('change', ({ userId, reason } = {}) => {
+identityEvents.on('change', ({ userId, reason, previousUserId } = {}) => {
   if (!userId) return;
+  // A live identify on the same account already refreshes and notifies
+  // that socket through identifySocket. It does not change other sessions.
+  if (reason === 'identify' && userId === previousUserId) return;
   refreshSocketsForUser(userId);
 
   if (reason === 'deterred') {
@@ -682,6 +675,7 @@ identityEvents.on('change', ({ userId, reason } = {}) => {
             runs the same disconnect cleanup and then lets the normal client
             reconnect path restore its chat-only session.
           */
+          socket.data.plannedTransportClose = true;
           socket.conn.close();
         }
       }, DETERRED_DISCONNECT_DELAY_MS);

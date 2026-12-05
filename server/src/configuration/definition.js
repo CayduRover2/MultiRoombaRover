@@ -8,9 +8,8 @@ const llmCommentary = require('../services/llmCommentaryService/configuration');
 const overseerControl = require('../services/overseerControlService/configuration');
 const barcodeGames = require('../services/barcodeGameService/configuration');
 const media = require('../services/mediaMtxService/configuration');
+const networkHealth = require('../services/networkHealth/configuration');
 const bandwidthSavings = require('../helpers/bandwidthSavings.configuration');
-const audioForward = require('../services/audioForwardService/configuration');
-const audioLevels = require('../services/audioLevelsService/configuration');
 const homeAssistant = require('../services/homeAssistantService/configuration');
 const homeAssistantActivities = require('../services/homeAssistantActivitiesService/configuration');
 const roomAudio = require('../services/roomAudioService/configuration');
@@ -23,7 +22,6 @@ const buttonBox = require('../services/buttonBoxService/configuration');
 const barcodeScanner = require('../services/barcodeScannerService/configuration');
 const commands = require('../services/operatorCommandService/configuration');
 const discord = require('../services/discordBotService/configuration');
-const fleetReports = require('../services/fleetReportService/configuration');
 const roverLearning = require('../services/roverLearningService/configuration');
 
 /*
@@ -42,8 +40,7 @@ const definitions = [
   barcodeGames,
   media,
   bandwidthSavings,
-  audioForward,
-  audioLevels,
+  networkHealth,
   homeAssistant,
   // Activities own a separate catalog even though the HA connection is shared.
   homeAssistantActivities,
@@ -59,7 +56,6 @@ const definitions = [
   discord,
   sessionConfiguration.socials,
   sessionConfiguration.driverAd,
-  fleetReports,
   roverLearning,
 ];
 

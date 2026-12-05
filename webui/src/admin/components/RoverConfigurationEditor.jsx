@@ -46,9 +46,14 @@ function RoverForm({ socket, record, online }) {
     } catch (error) { setMessage(error.message); }
     finally { setBusy(false); }
   }
-  return <div className="space-y-2">
-    <p className="text-sm">{online ? 'Management connected' : 'Management offline — edits are retained locally.'}</p>
-    {record.updateStatus && <p role="status">Update: {record.updateStatus.state} — {record.updateStatus.message}</p>}
+  return <div className="space-y-0.5">
+    <div className="flex flex-wrap items-end gap-0.5">
+      <button type="button" className="button-dark text-xs" disabled={busy || !online} onClick={() => save()}>
+        {busy ? 'Saving…' : 'Save to this rover'}
+      </button>
+    </div>
+    <p className="text-sm">{online ? 'Management connected' : 'Management offline.'}</p>
+    {record.updateStatus && <p role="status">Update: {record.updateStatus.state}. {record.updateStatus.message}</p>}
     <p role="status">{message}</p>
     {results.length > 0 && <ul>{results.map((result) => <li key={result.roverId}>{result.roverId}: {result.success ? 'Saved' : result.error}</li>)}</ul>}
     <SchemaConfigurationForm liveData={{ record, draft }} schema={schema} value={draft} onChange={setDraft} disabled={busy || !online}
@@ -57,7 +62,7 @@ function RoverForm({ socket, record, online }) {
       renderObjectFooter={(path) => path.length === 2 && path[0] === 'media' && record.profiles?.[path[1]]
         ? <MediaProfiles socket={socket} record={record} online={online && !busy} category={path[1]}
             draft={draft} /> : null} />
-    <button type="button" className="button-dark text-xs" disabled={busy || !online} onClick={() => save()}>Save to this rover</button>
+
   </div>;
 }
 
@@ -80,7 +85,7 @@ function MediaProfiles({ socket, record, online, category, draft }) {
   async function save() {
     setBusy(true);
     try {
-      await request(socket, 'roverManagement:saveProfile', { roverId: record.roverId, category, profile, config: { ...draft, media: { ...draft.media, [category]: { ...draft.media[category], profile: 'custom' } } } });
+      await request(socket, 'roverManagement:saveProfile', { roverId: record.roverId, category, profile: { ...profile, setupSteps: (profile.setupSteps || []).map((step) => step.trim()).filter(Boolean) }, config: { ...draft, media: { ...draft.media, [category]: { ...draft.media[category], profile: 'custom' } } } });
       setMessage('Custom profile saved and selected. Rover is restarting.');
     } catch (error) { setMessage(error.message); }
     finally { setBusy(false); }
@@ -88,6 +93,7 @@ function MediaProfiles({ socket, record, online, category, draft }) {
   return <div className="space-y-0.5 text-xs">
     <p>{selected?.description || 'Selected profile is unavailable.'}</p>
     {selected && <>
+      {selected.setupSteps?.length > 0 && <p>Shared setup {selected.setupSteps.join(" → ")}</p>}
       <label className="block">Setup command<textarea className="field-input w-full font-mono" readOnly rows={4} value={selected.setup || ''} /></label>
       <label className="block">Run command<textarea className="field-input w-full font-mono" readOnly rows={8} value={selected.run} /></label>
       <button type="button" className="button-dark" disabled={!online || busy} onClick={() => {
@@ -98,6 +104,11 @@ function MediaProfiles({ socket, record, online, category, draft }) {
     <p>Status: {record.mediaStatus?.[category] || (online ? 'Waiting for status' : 'Offline')}</p>
     {editing && <div className="space-y-0.5">
     <fieldset disabled={!online || busy}>
+      <label className="block">Shared setup steps (one per line)
+        <textarea className="field-input block w-full font-mono" rows={3}
+          value={(profile.setupSteps || []).join("\n")}
+          onChange={(event) => setProfile((previous) => ({ ...previous, setupSteps: event.target.value.split("\n") }))} />
+      </label>
       {['name', 'description', 'setup', 'run'].map((key) => <label key={key} className="block">{key}
         <textarea className="field-input block w-full" rows={['setup', 'run'].includes(key) ? 4 : 1}
           value={profile[key]} onChange={(event) => setProfile((previous) => ({ ...previous, [key]: event.target.value }))} />
@@ -112,10 +123,11 @@ function MediaProfiles({ socket, record, online, category, draft }) {
   </div>;
 }
 
-export default function RoverConfigurationEditor({ socket, selected, onSelect }) {
+export function useManagementRecords(socket) {
   const [records, setRecords] = useState({});
   const [error, setError] = useState('');
   useEffect(() => {
+    if (!socket) return;
     let active = true;
     // Keep drafts mounted on disconnect. Only an authoritative new hello
     // replaces the form, including when configuration changes the rover name.
@@ -162,15 +174,10 @@ export default function RoverConfigurationEditor({ socket, selected, onSelect })
       socket.off('roverManagement:updateStatus', updateStatus);
     };
   }, [socket]);
-  const id = selected || Object.keys(records)[0] || '';
-  const record = records[id];
-  return <div id="fleet-configuration" className="space-y-0.5 scroll-mt-4">
-    <h2 className="text-sm font-semibold">Configure rover</h2>
-    {error && <p role="alert">{error}</p>}
-    <label>Rover <select className="bg-slate-900 text-slate-100" value={id} onChange={(event) => onSelect(event.target.value)}>
-      {!id && <option value="">No management connections</option>}
-      {Object.values(records).map((entry) => <option key={entry.roverId} value={entry.roverId}>{entry.roverId}{entry.online ? '' : ' (offline)'}</option>)}
-    </select></label>
-    {record && <RoverForm key={`${id}:${JSON.stringify(record.config)}`} socket={socket} record={record} online={record.online} />}
-  </div>;
+  return { records, error };
+}
+
+export default function RoverConfigurationEditor({ socket, record }) {
+  if (!record) return <p>Waiting for a management connection.</p>;
+  return <RoverForm key={JSON.stringify([record.roverId, record.config])} socket={socket} record={record} online={record.online} />;
 }

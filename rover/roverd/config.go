@@ -41,6 +41,7 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(d.Duration.String()) }
 
 type BRCConfig struct {
+	Output     string   `json:"output" jsonschema:"enum=gpio,enum=rts,enum=dtr"`
 	Enabled    bool     `json:"enabled"`
 	GPIOPin    int      `json:"gpioPin"`
 	GPIOChip   string   `json:"gpioChip"`
@@ -60,24 +61,10 @@ type AudioConfig struct {
 	MixerCard        string `json:"mixerCard" jsonschema:"minLength=1"`
 	OutputSampleRate int    `json:"outputSampleRate" jsonschema:"minimum=8000,maximum=192000"`
 	OutputChannels   int    `json:"outputChannels" jsonschema:"minimum=1,maximum=8"`
-	TTSEnabled       bool   `json:"ttsEnabled"`
-	DefaultEngine    string `json:"defaultEngine"`
-	DefaultVoice     string `json:"defaultVoice"`
-	DefaultPitch     int    `json:"defaultPitch"`
-}
-
-type HornConfig struct {
-	Enabled     bool     `json:"enabled"`
-	Volume      float64  `json:"volume"`
-	SampleRate  int      `json:"sampleRate"`
-	Channels    int      `json:"channels"`
-	SineGain    float64  `json:"sineGain"`
-	SawGain     float64  `json:"sawGain"`
-	MaxDuration Duration `json:"maxDuration"`
 }
 
 type MediaConfig struct {
-	// RTSPPort is shared by the derived video, microphone, and forwarded-audio
+	// RTSPPort is shared by the derived video, microphone, and speaker
 	// RTSP URLs. Keeping it at this level prevents each nested block from needing
 	// to repeat the same server port when the common MediaMTX listener is used.
 	RTSPPort      int                 `json:"rtspPort" jsonschema:"minimum=1,maximum=65535"`
@@ -106,13 +93,10 @@ type AudioCaptureConfig struct {
 
 type AudioPlaybackConfig struct {
 	Profile string `json:"profile" jsonschema:"minLength=1"`
-	// AudioPlayback describes the reverse stream that VIP users publish into
-	// MediaMTX for playback on the rover speaker. The URL is a request/read URL
-	// for the rover listener, while the server converts it to publish mode when
-	// it needs to inject audio.
+	// AudioPlayback subscribes to the server-mixed speaker stream.
 	Enabled bool `json:"enabled"`
-	// ForwardURL is derived because the server and rover must agree on the exact -fwd path.
-	ForwardURL string `json:"-"`
+	// StreamURL is derived because the server and rover must agree on the exact -speaker path.
+	StreamURL string `json:"-"`
 }
 
 type CameraServoConfig struct {
@@ -194,7 +178,6 @@ type Config struct {
 	MaxWheelMMs   int                 `json:"maxWheelSpeed" jsonschema:"minimum=1,maximum=500"`
 	Media         MediaConfig         `json:"media"`
 	Audio         AudioConfig         `json:"audio"`
-	Horn          HornConfig          `json:"horn"`
 	AutoSideBrush AutoSideBrushConfig `json:"autoSideBrush"`
 	Private       PrivateConfig       `json:"private"`
 }
@@ -203,11 +186,12 @@ type Config struct {
 // configuration is always a complete object.
 func DefaultConfig() Config {
 	cfg := Config{
-		Name: "rover", ServerURL: "ws://localhost:8080/rover",
+		Name: "rover", ServerURL: "ws://localhost:65037/rover",
 		Serial:  SerialConfig{Device: "/dev/ttyUSB0", Baud: 115200},
 		Battery: BatteryConfig{Full: 2068, Warn: 1700, Urgent: 1650},
 		PiGPIO: PiGPIOConfig{
 			BRC: BRCConfig{
+				Output:   "gpio",
 				Enabled:  true,
 				GPIOPin:  4,
 				GPIOChip: "gpiochip0",
@@ -253,19 +237,6 @@ func DefaultConfig() Config {
 		},
 		Audio: AudioConfig{
 			InputDevice: "hw:0,0", OutputDevice: "hw:0,0", MixerCard: "0", OutputSampleRate: 48000, OutputChannels: 2,
-			TTSEnabled:    true,
-			DefaultEngine: "google",
-			DefaultVoice:  "rms",
-			DefaultPitch:  50,
-		},
-		Horn: HornConfig{
-			Enabled:     true,
-			Volume:      0.25,
-			SampleRate:  48000,
-			Channels:    1,
-			SineGain:    1.0,
-			SawGain:     0.7,
-			MaxDuration: Duration{Duration: 10000 * time.Millisecond},
 		},
 		AutoSideBrush: AutoSideBrushConfig{
 			Enabled: true,
@@ -343,6 +314,9 @@ func validateConfig(cfg *Config) error {
 	if err != nil || server.Hostname() == "" || (server.Scheme != "ws" && server.Scheme != "wss") || server.Path != "/rover" || server.RawQuery != "" || server.Fragment != "" {
 		return errors.New("serverUrl must be ws://host[:port]/rover or wss://host[:port]/rover")
 	}
+	// Keep existing rover configs pointed at their server when moving off the web port.
+	server.Host = net.JoinHostPort(server.Hostname(), "65037")
+	cfg.ServerURL = server.String()
 	if cfg.Serial.Device == "" || cfg.Serial.Baud == 0 {
 		return errors.New("serial device/baud required")
 	}
@@ -361,6 +335,19 @@ func validateConfig(cfg *Config) error {
 	if err := validateMediaConfig(&cfg.Media, cfg.ServerURL, cfg.Name); err != nil {
 		return fmt.Errorf("media: %w", err)
 	}
+	brc := cfg.PiGPIO.BRC
+	switch brc.Output {
+	case "gpio":
+		if cfg.PiGPIO.Enabled && brc.Enabled && brc.GPIOPin < 0 {
+			return errors.New("piGpio.brc: GPIO pin must be nonnegative")
+		}
+	case "rts", "dtr":
+	default:
+		return fmt.Errorf("piGpio.brc: unknown output %q", brc.Output)
+	}
+	if brc.Enabled && (brc.Output != "gpio" || cfg.PiGPIO.Enabled) && (brc.PulseWidth.Duration <= 0 || brc.PulseWidth.Duration >= brc.PulseEvery.Duration) {
+		return errors.New("piGpio.brc: pulse width must be positive and shorter than the interval")
+	}
 	if cfg.PiGPIO.Enabled {
 		if err := validateServoConfig(&cfg.PiGPIO.CameraServo); err != nil {
 			return fmt.Errorf("cameraServo: %w", err)
@@ -371,15 +358,9 @@ func validateConfig(cfg *Config) error {
 		if err := validateGPIOToggleConfig(&cfg.PiGPIO.Laser); err != nil {
 			return fmt.Errorf("laser: %w", err)
 		}
-		if cfg.PiGPIO.BRC.Enabled && (cfg.PiGPIO.BRC.GPIOPin < 0 || cfg.PiGPIO.BRC.PulseEvery.Duration <= 0 || cfg.PiGPIO.BRC.PulseWidth.Duration <= 0) {
-			return errors.New("piGpio.brc: nonnegative pin and positive pulse durations required")
-		}
-	}
-	if err := validateAudioRouting(cfg.Audio); err != nil {
-		return err
+
 	}
 	validateAudioConfig(&cfg.Audio)
-	validateHornConfig(&cfg.Horn)
 	validateAutoSideBrushConfig(&cfg.AutoSideBrush)
 	return nil
 }
@@ -427,17 +408,7 @@ func clampFloat(value, min, max float64) float64 {
 	return value
 }
 
-func validateAudioConfig(cfg *AudioConfig) {
-	if cfg.DefaultEngine == "" {
-		cfg.DefaultEngine = "google"
-	}
-	if cfg.DefaultVoice == "" {
-		cfg.DefaultVoice = "rms"
-	}
-	if cfg.DefaultPitch <= 0 {
-		cfg.DefaultPitch = 50
-	}
-}
+func validateAudioConfig(cfg *AudioConfig) {}
 
 func validateMediaConfig(cfg *MediaConfig, serverURL string, roverName string) error {
 	// Normalize shared settings before they become profile command variables.
@@ -475,36 +446,12 @@ func validateAudioCaptureConfig(cfg *AudioCaptureConfig, serverURL string, rover
 }
 
 func validateAudioPlaybackConfig(cfg *AudioPlaybackConfig, serverURL string, roverName string, rtspPort int) error {
-	derived, err := deriveReadURL(serverURL, roverName+"-fwd", rtspPort)
+	derived, err := deriveReadURL(serverURL, roverName+"-speaker", rtspPort)
 	if err != nil {
-		return fmt.Errorf("derive forwardUrl: %w", err)
+		return fmt.Errorf("derive streamUrl: %w", err)
 	}
-	cfg.ForwardURL = derived
+	cfg.StreamURL = derived
 	return nil
-}
-
-func validateHornConfig(cfg *HornConfig) {
-	if cfg.Volume <= 0 {
-		cfg.Volume = 0.25
-	}
-	if cfg.Volume > 1 {
-		cfg.Volume = 1
-	}
-	if cfg.SampleRate <= 0 {
-		cfg.SampleRate = 48000
-	}
-	if cfg.Channels <= 0 {
-		cfg.Channels = 1
-	}
-	if cfg.SineGain <= 0 {
-		cfg.SineGain = 1.0
-	}
-	if cfg.SawGain <= 0 {
-		cfg.SawGain = 0.7
-	}
-	if cfg.MaxDuration.Duration <= 0 {
-		cfg.MaxDuration = Duration{Duration: 1200 * time.Millisecond}
-	}
 }
 
 func validateGPIOToggleConfig(cfg *GPIOToggleConfig) error {
@@ -580,6 +527,6 @@ func (cfg *Config) MediaMetadata() map[string]any {
 	json.Unmarshal(data, &media)
 	media["video"].(map[string]any)["publishUrl"] = cfg.Media.Video.PublishURL
 	media["audioCapture"].(map[string]any)["publishUrl"] = cfg.Media.AudioCapture.PublishURL
-	media["audioPlayback"].(map[string]any)["forwardUrl"] = cfg.Media.AudioPlayback.ForwardURL
+	media["audioPlayback"].(map[string]any)["streamUrl"] = cfg.Media.AudioPlayback.StreamURL
 	return media
 }

@@ -3,6 +3,7 @@ package roverd
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -16,6 +17,9 @@ import (
 
 type WSClient struct {
 	autoCharge   *AutoChargeController
+	runtime      roverRuntime
+	docking      dockingController
+	results      chan ackMessage
 	commandMu    sync.Mutex
 	stopping     atomic.Bool
 	stateChanged chan struct{}
@@ -27,7 +31,6 @@ type WSClient struct {
 	events       chan RoverEvent
 	media        *MediaSupervisor
 	servo        CameraServoController
-	horn         *HornSynth
 	headlight    ToggleController
 	laser        ToggleController
 	peripherals  *PeripheralManager
@@ -38,8 +41,6 @@ type WSClient struct {
 	watchdogMu   sync.Mutex
 	watchdogOpen bool
 	watchdogOK   bool
-	ttsQueue     chan *ttsPayload
-	chromeTTS    *chromeTTSDaemon
 	lastAux      motorPWMPayload
 	autoSideOn   bool
 	connMu       sync.Mutex
@@ -48,46 +49,25 @@ type WSClient struct {
 	rebootT      *time.Timer
 	seekIssued   bool
 	rebootIssued bool
-	audioLevels  AudioLevels
-	audioMu      sync.RWMutex
 }
 
 func NewWSClient(cfg *Config, adapter *SerialAdapter, frames <-chan []byte, events chan RoverEvent, media *MediaSupervisor, servo CameraServoController, headlight ToggleController, laser ToggleController, peripherals *PeripheralManager, logger *log.Logger, console *ConsoleNotifier) *WSClient {
-	var ttsQueue chan *ttsPayload
-	if cfg.Audio.TTSEnabled {
-		ttsQueue = make(chan *ttsPayload, 2)
-	}
-	var chromeTTS *chromeTTSDaemon
-	if cfg.Audio.TTSEnabled {
-		chromeTTS = NewChromeTTSDaemon(logger)
-	}
-	var horn *HornSynth
-	if cfg.Horn.Enabled {
-		horn = NewHornSynth(cfg.Horn, logger)
-	}
 	client := &WSClient{
 		stateChanged: make(chan struct{}, 1),
+		results:      make(chan ackMessage, 16),
 		cfg:          cfg,
 		adapter:      adapter,
 		sensorFrames: frames,
 		events:       events,
 		media:        media,
 		servo:        servo,
-		horn:         horn,
 		headlight:    headlight,
 		laser:        laser,
 		peripherals:  peripherals,
 		log:          logger,
 		console:      console,
-		ttsQueue:     ttsQueue,
-		chromeTTS:    chromeTTS,
-		audioLevels: AudioLevels{
-			HornGain:    1.0,
-			TTSGain:     1.0,
-			ForwardGain: 1.0,
-		},
 	}
-	client.applyAudioLevelsToMixer(client.audioLevels)
+	client.roverState.Speaker = loadSpeakerSettings(logger)
 	return client
 }
 
@@ -95,6 +75,7 @@ func (c *WSClient) Run(ctx context.Context) error {
 	if c.stopping.Load() {
 		return fmt.Errorf("roverd is stopping")
 	}
+
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
@@ -107,9 +88,6 @@ func (c *WSClient) Run(ctx context.Context) error {
 	c.markConnected()
 	defer conn.Close(websocket.StatusInternalError, "closed")
 	defer c.markDisconnected()
-	if c.chromeTTS != nil {
-		defer c.chromeTTS.Shutdown()
-	}
 
 	c.refreshState()
 	if err := c.sendHello(ctx, conn); err != nil {
@@ -120,8 +98,6 @@ func (c *WSClient) Run(ctx context.Context) error {
 	}
 
 	errCh := make(chan error, 2)
-	c.startTTSWorker(ctx)
-	c.warmChromeTTS(ctx)
 	go func() {
 		errCh <- c.readLoop(ctx, conn)
 	}()
@@ -167,7 +143,7 @@ func (c *WSClient) sendHello(ctx context.Context, conn *websocket.Conn) error {
 		Media:         c.cfg.MediaMetadata(),
 		CameraServo:   cameraServoConfig,
 		Audio:         c.cfg.Audio,
-		Horn:          c.cfg.Horn,
+		Speaker:       c.speakerSettings(),
 		Headlight:     headlightConfig,
 		Laser:         laserConfig,
 		Peripherals:   c.peripherals.Inventory(),
@@ -216,10 +192,40 @@ func (c *WSClient) dispatch(ctx context.Context, msg *inboundMessage) error {
 	if c.stopping.Load() {
 		return fmt.Errorf("roverd is stopping")
 	}
+	if msg.Type == "speaker" && msg.Speaker != nil {
+		return c.handleSpeaker(msg.Speaker)
+	}
+	// Once accepted, undocking owns the rover until contact is lost or its
+	// three-second reverse timeout expires. This includes neutral joystick
+	// input, protection output, raw mode commands, and cancellation requests.
+	if c.docking.operation != nil {
+		return nil
+	}
+	// Hold incoming motor commands while contact is present so they cannot
+	// undo the contact stop before charging starts. Contact loss releases this.
+	if c.runtime.sample.ChargeSources&sourceHomeBase != 0 {
+		moving := msg.DriveDirect != nil && (msg.DriveDirect.Left != 0 || msg.DriveDirect.Right != 0)
+		motors := msg.MotorPWM != nil && (msg.MotorPWM.Main != 0 || msg.MotorPWM.Side != 0 || msg.MotorPWM.Vacuum != 0)
+		if moving || motors {
+			return fmt.Errorf("motion blocked while docked; undock first")
+		}
+		if msg.Raw != "" {
+			raw, err := base64.StdEncoding.DecodeString(msg.Raw)
+			if err != nil {
+				return err
+			}
+			if len(raw) > 0 && (raw[0] == 137 || raw[0] == 145 || raw[0] == 138 || raw[0] == 144 || raw[0] == 146) {
+				return fmt.Errorf("raw motor command blocked while docked")
+			}
+		}
+	}
 	switch {
+	case msg.Type == "undock" || msg.Type == "dockAssist" || msg.Type == "autoDock" || msg.Type == "cancelDocking":
+		return c.dockingCommand(msg)
 	case msg.DriveDirect != nil:
 		left := clamp(msg.DriveDirect.Left, -c.cfg.MaxWheelMMs, c.cfg.MaxWheelMMs)
 		right := clamp(msg.DriveDirect.Right, -c.cfg.MaxWheelMMs, c.cfg.MaxWheelMMs)
+		left, right = c.limitAssistDrive(left, right)
 		if err := c.adapter.DriveDirect(left, right); err != nil {
 			return err
 		}
@@ -242,6 +248,21 @@ func (c *WSClient) dispatch(ctx context.Context, msg *inboundMessage) error {
 		if err != nil {
 			return fmt.Errorf("raw decode: %w", err)
 		}
+
+		if len(buf) > 0 && (isModeOpcode(buf[0]) || buf[0] == 143) {
+			c.setDockAssist(false)
+			c.publishHardwareState(time.Since(c.runtime.seen) <= 1500*time.Millisecond)
+		}
+		if c.docking.assist && len(buf) == 5 {
+			switch buf[0] {
+			case 145:
+				left, right := c.limitAssistDrive(int(int16(binary.BigEndian.Uint16(buf[3:5]))), int(int16(binary.BigEndian.Uint16(buf[1:3]))))
+				return c.adapter.DriveDirect(left, right)
+			case 137:
+				speed := clamp(int(int16(binary.BigEndian.Uint16(buf[1:3]))), -60, 60)
+				binary.BigEndian.PutUint16(buf[1:3], uint16(int16(speed)))
+			}
+		}
 		if err := c.adapter.SendRaw(buf); err != nil {
 			return err
 		}
@@ -250,19 +271,18 @@ func (c *WSClient) dispatch(ctx context.Context, msg *inboundMessage) error {
 		}
 		return nil
 	case msg.Servo != nil:
+		if c.docking.assist {
+			return fmt.Errorf("camera controlled by dock assist")
+		}
 		if c.servo == nil {
 			return fmt.Errorf("camera servo disabled")
 		}
 		return c.handleServoCommand(msg.Servo)
 	case msg.TTS != nil:
-		return c.enqueueTTS(msg.TTS)
-	case msg.Horn != nil:
-		if c.horn == nil {
-			return fmt.Errorf("horn disabled")
-		}
-		return c.horn.HandlePayload(msg.Horn)
-	case msg.AudioLevels != nil:
-		return c.handleAudioLevels(msg.AudioLevels)
+		// Speech is synthesized by the server and consumed by the always-on
+		// speaker media profile. Keep the command for rover-side acknowledgement and
+		// protocol visibility, but never synthesize it locally.
+		return nil
 	case msg.Headlight != nil:
 		return c.handleToggleCommand("headlight", c.headlight, msg.Headlight)
 	case msg.Laser != nil:
@@ -350,51 +370,6 @@ func (c *WSClient) applyAutoSideBrush(left, right int) {
 	c.autoSideOn = true
 }
 
-func (c *WSClient) enqueueTTS(payload *ttsPayload) error {
-	if c.ttsQueue == nil {
-		return fmt.Errorf("tts disabled")
-	}
-	select {
-	case c.ttsQueue <- payload:
-		return nil
-	default:
-		return fmt.Errorf("tts busy")
-	}
-}
-
-func (c *WSClient) startTTSWorker(ctx context.Context) {
-	if c.ttsQueue == nil {
-		return
-	}
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case payload := <-c.ttsQueue:
-				if payload == nil {
-					continue
-				}
-				if err := c.handleTTSPayload(ctx, payload); err != nil {
-					c.log.Printf("tts failed: %v", err)
-					c.emitEvent("tts.error", map[string]any{"error": err.Error()})
-				}
-			}
-		}
-	}()
-}
-
-func (c *WSClient) warmChromeTTS(ctx context.Context) {
-	if c.chromeTTS == nil {
-		return
-	}
-	go func() {
-		if err := c.chromeTTS.Start(ctx); err != nil {
-			c.log.Printf("chromegtts warmup failed: %v", err)
-		}
-	}()
-}
-
 func (c *WSClient) handleServoCommand(payload *servoPayload) error {
 	switch {
 	case payload.Angle != nil:
@@ -412,7 +387,6 @@ func (c *WSClient) forwardSensors(ctx context.Context, conn *websocket.Conn) {
 	const (
 		sensorSilenceTimeout   = 5 * time.Second
 		sensorRecoveryCooldown = 3 * time.Second
-		sensorCommandPause     = 50 * time.Millisecond
 	)
 
 	timer := time.NewTimer(sensorSilenceTimeout)
@@ -447,7 +421,7 @@ func (c *WSClient) forwardSensors(ctx context.Context, conn *websocket.Conn) {
 				idleFor = sensorSilenceTimeout
 			}
 
-			c.recoverSensorStream(idleFor, sensorCommandPause)
+			c.recoverSensorStream(idleFor)
 			lastRecovery = now
 			resetTimer()
 		case frame := <-c.sensorFrames:
@@ -472,24 +446,30 @@ func (c *WSClient) forwardSensors(ctx context.Context, conn *websocket.Conn) {
 
 // RoverState is a complete operational snapshot; nil means the role is absent.
 type RoverState struct {
-	HeadlightOn *bool `json:"headlightOn"`
-	LaserOn     *bool `json:"laserOn"`
+	Help          HelpState       `json:"help"`
+	Speaker       SpeakerSettings `json:"speaker"`
+	DockingStatus dockingStatus   `json:"dockingStatus"`
+	DrivingMode   *bool           `json:"drivingMode"`
+	DockAssist    *bool           `json:"dockAssist"`
+	Docking       *bool           `json:"docking"`
+	Docked        *bool           `json:"docked"`
+	Battery       BatteryState    `json:"battery"`
+	HeadlightOn   *bool           `json:"headlightOn"`
+	LaserOn       *bool           `json:"laserOn"`
 }
 
 func (c *WSClient) refreshState() {
-	next := RoverState{}
+	var headlight, laser *bool
 	if c.headlight != nil {
-		value := c.headlight.On()
-		next.HeadlightOn = &value
+		headlight = boolValue(c.headlight.On())
 	}
 	if c.laser != nil {
-		value := c.laser.On()
-		next.LaserOn = &value
+		laser = boolValue(c.laser.On())
 	}
 	c.stateMu.Lock()
 	old, _ := json.Marshal(c.roverState)
-	updated, _ := json.Marshal(next)
-	c.roverState = next
+	c.roverState.HeadlightOn, c.roverState.LaserOn = headlight, laser
+	updated, _ := json.Marshal(c.roverState)
 	c.stateMu.Unlock()
 	if string(old) != string(updated) {
 		select {
@@ -514,6 +494,11 @@ func (c *WSClient) forwardState(ctx context.Context, conn *websocket.Conn) {
 		select {
 		case <-ctx.Done():
 			return
+		case result := <-c.results:
+			if err := writeJSON(ctx, conn, result); err != nil {
+				conn.CloseNow()
+				return
+			}
 		case <-c.stateChanged:
 			if err := send(); err != nil {
 				conn.CloseNow()
@@ -614,6 +599,13 @@ func (c *WSClient) markConnected() {
 }
 
 func (c *WSClient) markDisconnected() {
+	c.commandMu.Lock()
+	if c.docking.assist {
+		c.setDockAssist(false)
+		_ = c.adapter.DriveDirect(0, 0)
+		c.publishHardwareState(time.Since(c.runtime.seen) <= 1500*time.Millisecond)
+	}
+	c.commandMu.Unlock()
 	if c.stopping.Load() {
 		return
 	}
@@ -678,10 +670,10 @@ func (c *WSClient) handleRebootTimeout() {
 	}
 }
 
-func (c *WSClient) recoverSensorStream(idleFor time.Duration, cmdPause time.Duration) {
+func (c *WSClient) recoverSensorStream(idleFor time.Duration) {
 	c.commandMu.Lock()
 	defer c.commandMu.Unlock()
-	if c.stopping.Load() {
+	if c.stopping.Load() || c.docking.operation != nil {
 		return
 	}
 	c.recoverMu.Lock()
@@ -705,17 +697,14 @@ func (c *WSClient) recoverSensorStream(idleFor time.Duration, cmdPause time.Dura
 		c.console.Notify(fmt.Sprintf("Sensor watchdog is restarting the Roomba sensor stream after %.1f seconds without data.", idleFor.Seconds()))
 	}
 
+	// Restore the OI before requesting telemetry, as in the original recovery.
 	if err := c.adapter.StartOI(); err != nil {
 		c.log.Printf("watchdog start OI failed: %v", err)
 		c.emitEvent("sensorWatchdog.error", map[string]any{"error": err.Error()})
-		// Unlike the restart notice, every concrete command failure is useful
-		// diagnostic information and may change between recovery attempts.
 		c.console.Notify(fmt.Sprintf("Sensor watchdog recovery failed while starting the Roomba OI: %v", err))
 		return
 	}
-	if cmdPause > 0 {
-		time.Sleep(cmdPause)
-	}
+	time.Sleep(50 * time.Millisecond)
 
 	if err := c.adapter.StartSensorStream(defaultStreamPackets); err != nil {
 		c.log.Printf("watchdog start stream failed: %v", err)
@@ -782,6 +771,9 @@ func isModeOpcode(op byte) bool {
 func (c *WSClient) PrepareShutdown() error {
 	c.commandMu.Lock()
 	defer c.commandMu.Unlock()
+	if c.docking.operation != nil {
+		return fmt.Errorf("wait for undocking to finish")
+	}
 	c.stopping.Store(true)
 	if c.autoCharge != nil {
 		c.autoCharge.SetPaused(true)
@@ -794,19 +786,16 @@ func (c *WSClient) PrepareShutdown() error {
 		c.rebootT.Stop()
 	}
 	c.connMu.Unlock()
-	if c.horn != nil {
-		c.horn.HandlePayload(&hornPayload{Action: "stop"})
-	}
 	return c.stopMotionForSystemCommand("management action")
 }
 
 func (c *WSClient) ResumeControl() {
 	c.commandMu.Lock()
-	defer c.commandMu.Unlock()
 	if c.autoCharge != nil {
 		c.autoCharge.SetPaused(false)
 	}
 	c.stopping.Store(false)
+	c.commandMu.Unlock()
 	// A rejected management action must restore disconnect safety timers too.
 	c.connMu.Lock()
 	connected := c.connected

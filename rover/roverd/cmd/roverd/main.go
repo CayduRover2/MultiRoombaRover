@@ -22,7 +22,6 @@ func main() {
 	flag.StringVar(&cfgPath, "config", "/etc/roverd.json", "path to roverd JSON configuration")
 	printDefaults := flag.Bool("print-default-config", false, "print a complete initial JSON configuration and exit")
 	printProfiles := flag.Bool("print-media-profiles", false, "read and print media profiles without running commands")
-	printAudio := flag.Bool("print-audio-config", false, "print generated ALSA configuration without installing it")
 	printSchema := flag.Bool("print-config-schema", false, "print the configuration JSON Schema and exit")
 	checkConfig := flag.Bool("check-config", false, "validate configuration without opening hardware or connecting")
 	flag.Parse()
@@ -48,11 +47,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
-	if *printAudio {
-		fmt.Print(roverd.AudioConfiguration(cfg.Audio))
-		return
-	}
 	if *checkConfig {
+		profiles, err := roverd.LoadMediaProfiles(repoPath)
+		if err != nil {
+			log.Fatalf("load media profiles: %v", err)
+		}
+		if _, err := roverd.ResolveAudio(cfg, profiles); err != nil {
+			log.Fatalf("resolve audio routing: %v", err)
+		}
 		fmt.Println("Configuration valid")
 		return
 	}
@@ -76,9 +78,6 @@ func run(cfg *roverd.Config, cfgPath, repoPath string) bool {
 	console.SetEvents(events)
 	var restarting atomic.Bool
 	management := roverd.NewManagementClient(cfg, cfgPath, events, logger, func() { restarting.Store(true); cancel() })
-	if err := roverd.ConfigureAudio(cfg.Audio); err != nil {
-		console.Notify(fmt.Sprintf("Audio routing unavailable: %v", err))
-	}
 	media, err := roverd.NewMediaSupervisor(cfg, repoPath, events, logger)
 	if err != nil {
 		console.Notify(fmt.Sprintf("Media profiles unavailable: %v", err))
@@ -107,6 +106,17 @@ func runHardware(ctx context.Context, cfg *roverd.Config, eventStream chan rover
 		return fmt.Errorf("open serial: %w", err)
 	}
 	defer serialPort.Close()
+	brc := cfg.PiGPIO.BRC
+	if brc.Enabled && brc.Output != "gpio" {
+		pulser, err := roverd.NewSerialBRCPulser(brc, serialPort, logger)
+		if err != nil {
+			console.Notify(fmt.Sprintf("BRC keepalive unavailable on %s: %v", brc.Output, err))
+		} else {
+			pulseCtx, stopPulse := context.WithCancel(ctx)
+			pulser.Start(pulseCtx)
+			defer func() { stopPulse(); pulser.Close() }()
+		}
+	}
 
 	// Peripheral discovery is intentionally a boot-time operation. The manager
 	// keeps successful USB ports open across server WebSocket reconnects and is
@@ -168,7 +178,8 @@ func runHardware(ctx context.Context, cfg *roverd.Config, eventStream chan rover
 
 	client := roverd.NewWSClient(cfg, adapter, sensorFrames, eventStream, mediaSupervisor, hardwareControllers.CameraServo, hardwareControllers.Headlight, hardwareControllers.Laser, peripherals, logger, console)
 	client.SetAutoCharge(autoCharge)
-	go autoCharge.Run(ctx, sensorSamples)
+	go client.ObserveHardware(ctx, sensorSamples)
+
 	if !management.SetRuntime(client, mediaSupervisor) {
 		return nil
 	}

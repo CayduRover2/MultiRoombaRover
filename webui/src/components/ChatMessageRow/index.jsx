@@ -1,18 +1,28 @@
 // Chat Message Row
 // Purpose: Defines the Chat Message Row module and the local helpers/components used in this file.
 // Scope: Keeps behavior unchanged while isolating this concern into a clear, single-responsibility unit.
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { FaDiscord } from 'react-icons/fa';
 import Linkify from 'linkify-react';
 import { useSessionSelector } from '../../context/SessionContext.jsx';
 import RoverLabel from '../RoverLabel/index.jsx';
 import ChatEmbeds from './ChatEmbeds.jsx';
+import { ChatMessageAction, ChatMessageActions } from './ChatMessageActions.jsx';
 
 const LINK_OPTIONS = {
   target: '_blank',
   rel: 'noopener noreferrer',
   className: 'text-sky-300 underline break-all',
 };
+
+// Keep unreasonably long rows clipped to a fixed height until expanded. Clipping
+// is purely visual: the full text stays in the DOM. `max-height` +
+// `overflow-hidden` (not `line-clamp`) keeps `scrollHeight` reliable for the
+// overflow check below. `max-h-20` is a plain Tailwind spacing unit; expanding
+// simply removes this class.
+const CLAMP_CLASS = 'max-h-20 overflow-hidden';
+// Inset bottom shadow hints content is cut off; only when clamped AND overflowing.
+const CLAMP_SHADOW_CLASS = 'shadow-[inset_0_-16px_16px_-8px_rgb(0_0_0/0.9)]';
 
 function roleColors(role) {
   switch (role) {
@@ -105,7 +115,7 @@ function ProfileAvatar({ imageUrl, label }) {
   );
 }
 
-export function ChatIdentity({ message, toolsToggle = null }) {
+export function ChatIdentity({ message }) {
   const discordLabel = message.fromDiscord
     ? `${message.discordGuildName || 'Discord'} · ${displayName(message)}`
     : null;
@@ -141,7 +151,6 @@ export function ChatIdentity({ message, toolsToggle = null }) {
           className="shrink-0 text-[0.7rem]"
         />
       )}
-      {toolsToggle}
     </span>
   );
 }
@@ -175,6 +184,11 @@ export default function ChatMessageRow({ message, variant = 'message' }) {
   const role = useSessionSelector((state) => state.session?.role || null);
   const isSpectator = role === 'spectator';
   const [open, setOpen] = useState(false);
+  // Message truncation is separate from tool expansion: `expanded` reveals a
+  // visually clipped long message; `open` reveals tool-call details.
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const contentRef = useRef(null);
   // Typing payloads are transient presence events, not persisted chat messages.
   // Treating them as a row variant prevents tool expansion and message-specific
   // controls from appearing if a future typing payload happens to carry fields
@@ -189,56 +203,79 @@ export default function ChatMessageRow({ message, variant = 'message' }) {
   const isOpen = hasToolCalls && (isSpectator || open);
   const hasText = Boolean(String(message?.text || '').trim());
   const rowText = isTyping ? 'typing...' : message.text;
-  const toolsToggle =
-    hasToolCalls ? (
-      <button
-        type="button"
-        className="shrink-0 rounded-sm border border-slate-600/70 bg-slate-800/60 px-1 py-px text-[0.65rem] text-slate-200 hover:bg-slate-700/70"
-        onClick={() => {
-          if (isSpectator) return;
-          setOpen((v) => !v);
-        }}
-      >
-        {isOpen ? '▼' : '▶'} Tools ({toolCalls.length})
-      </button>
-    ) : null;
+  // Clip whenever collapsed, not only once overflow is known: a constrained
+  // element is what makes scrollHeight > clientHeight detectable.
+  const clamped = !expanded && !isTyping;
+  // Truncation is measured, not guessed from text length, because wrapping
+  // depends on rendered width. Re-check when the text or layout mode changes;
+  // skip while expanded/typing so an unclipped element does not clear
+  // `overflowing`. `max-height` + `overflow: hidden` never shrink scrollHeight,
+  // so clipped rows still report overflow correctly.
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el || expanded || isTyping) return;
+    setOverflowing(el.scrollHeight > el.clientHeight + 4);
+  }, [expanded, isTyping, rowText, isOpen]);
   return (
-    <div className={chatRowClass(message, variant)}>
-      <div className="flex w-full items-start gap-0.5">
-        <span
-          className={`min-w-0 flex-1 wrap-break-word leading-tight whitespace-pre-wrap ${isBot ? 'text-emerald-100' : 'text-slate-100'}`}
-        >
-          <ChatIdentity message={message} toolsToggle={toolsToggle} />
-          {!isOpen && (hasText || isTyping) ? (
-            <Linkify options={LINK_OPTIONS}>{` ${rowText}`}</Linkify>
-          ) : null}
-        </span>
-        {!isTyping ? (
-          <span className="shrink-0 text-[0.65rem] text-slate-400/60">
-            {formatTime(message.ts)}
+    <div className={`relative ${chatRowClass(message, variant)}`}>
+      <div
+        ref={contentRef}
+        className={`min-w-0 ${clamped ? CLAMP_CLASS : ''} ${clamped && overflowing ? CLAMP_SHADOW_CLASS : ''}`}
+      >
+        <div className="flex w-full items-start gap-0.5">
+          <span
+            className={`min-w-0 max-w-[80vw] flex-1 wrap-break-word leading-tight whitespace-pre-wrap ${isBot ? 'text-emerald-100' : 'text-slate-100'}`}
+          >
+            <ChatIdentity message={message} />
+            {!isOpen && (hasText || isTyping) ? (
+              <Linkify options={LINK_OPTIONS}>{` ${rowText}`}</Linkify>
+            ) : null}
           </span>
+          {!isTyping ? (
+            <span className="shrink-0 text-[0.65rem] text-slate-400/60">
+              {formatTime(message.ts)}
+            </span>
+          ) : null}
+        </div>
+        {isOpen && hasToolCalls ? (
+          <div className="w-full rounded-sm border border-slate-700/70 bg-slate-900/70 p-0.5 text-[0.68rem] text-slate-200">
+            {toolCalls.map((entry, idx) => {
+              const status = String(entry?.status || 'unknown');
+              const statusLabel = status === 'ok' ? 'ok' : status === 'blocked' ? 'blocked' : status === 'error' ? 'error' : 'unknown';
+              const argsText = JSON.stringify(entry?.args && typeof entry.args === 'object' ? entry.args : {});
+              return (
+                <div key={`${entry?.tool || 'tool'}-${idx}`} className="mb-0.5 last:mb-0">
+                  <div>{statusLabel} {entry?.tool || 'unknown'} args={argsText}</div>
+                  {entry?.error ? <div className="text-rose-300">error: {String(entry.error)}</div> : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+        {isOpen && hasText ? (
+          <div
+            className={`w-full wrap-break-word leading-tight whitespace-pre-wrap ${isBot ? 'text-emerald-100' : 'text-slate-100'}`}
+          >
+            <Linkify options={LINK_OPTIONS}>{message.text}</Linkify>
+          </div>
         ) : null}
       </div>
-      {isOpen && hasToolCalls ? (
-        <div className="w-full rounded-sm border border-slate-700/70 bg-slate-900/70 p-0.5 text-[0.68rem] text-slate-200">
-          {toolCalls.map((entry, idx) => {
-            const status = String(entry?.status || 'unknown');
-            const statusLabel = status === 'ok' ? 'ok' : status === 'blocked' ? 'blocked' : status === 'error' ? 'error' : 'unknown';
-            const argsText = JSON.stringify(entry?.args && typeof entry.args === 'object' ? entry.args : {});
-            return (
-              <div key={`${entry?.tool || 'tool'}-${idx}`} className="mb-0.5 last:mb-0">
-                <div>{statusLabel} {entry?.tool || 'unknown'} args={argsText}</div>
-                {entry?.error ? <div className="text-rose-300">error: {String(entry.error)}</div> : null}
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-      {isOpen && hasText ? (
-        <div className={`w-full wrap-break-word leading-tight whitespace-pre-wrap ${isBot ? 'text-emerald-100' : 'text-slate-100'}`}>
-          <Linkify options={LINK_OPTIONS}>{message.text}</Linkify>
-        </div>
-      ) : null}
+      {/* Bottom-right overlay; sibling of the clamped wrapper so it isn't clipped. */}
+      <ChatMessageActions>
+        {hasToolCalls ? (
+          <ChatMessageAction
+            onClick={() => {
+              if (isSpectator) return;
+              setOpen((v) => !v);
+            }}
+          >
+            {isOpen ? '▼' : '▶'} Tools ({toolCalls.length})
+          </ChatMessageAction>
+        ) : null}
+        {overflowing && !expanded && !isTyping ? (
+          <ChatMessageAction onClick={() => setExpanded(true)}>Show more</ChatMessageAction>
+        ) : null}
+      </ChatMessageActions>
       {!isTyping && hasText ? <ChatEmbeds text={message.text} /> : null}
     </div>
   );

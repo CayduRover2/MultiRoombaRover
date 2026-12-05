@@ -5,6 +5,7 @@ package roverd
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"io"
 	"log"
@@ -64,17 +65,8 @@ func (s *SensorStreamer) Run(ctx context.Context) {
 			continue
 		}
 
-		now := time.Now()
-		if !nextSend.IsZero() && now.Before(nextSend) {
-			continue
-		}
-		nextSend = now.Add(sensorThrottleMinimum)
-
-		select {
-		case s.rawOut <- frame:
-		default:
-		}
-
+		// A slow hardware handler must not stall serial reading or network
+		// telemetry. Offer every sample, dropping it if the queue is full.
 		if s.parsed != nil {
 			if sample, ok := decodeSensorSample(frame); ok {
 				select {
@@ -82,6 +74,15 @@ func (s *SensorStreamer) Run(ctx context.Context) {
 				default:
 				}
 			}
+		}
+		now := time.Now()
+		if !nextSend.IsZero() && now.Before(nextSend) {
+			continue
+		}
+		nextSend = now.Add(sensorThrottleMinimum)
+		select {
+		case s.rawOut <- frame:
+		default:
 		}
 	}
 }
@@ -103,13 +104,10 @@ func decodeSensorSample(frame []byte) (SensorSample, bool) {
 		return SensorSample{}, false
 	}
 	payload := frame[2 : 2+nBytes]
-	if len(payload) != expectedPayloadLength {
-		return SensorSample{}, false
-	}
 
 	idx := 0
 	var sample SensorSample
-	var seen byte
+	var seenGroup bool
 	for idx < len(payload) {
 		id := payload[idx]
 		idx++
@@ -122,15 +120,26 @@ func decodeSensorSample(frame []byte) (SensorSample, bool) {
 		}
 		segment := payload[idx : idx+size]
 		switch id {
-		case 21:
-			sample.ChargingState = segment[0]
-			seen |= 1
-		case 34:
-			sample.ChargeSources = segment[0]
-			seen |= 2
+		case 100:
+			// Match the original server decoder: use one coherent group-100
+			// snapshot, not later duplicate reads of charging/contact.
+			seenGroup = true
+			sample.WheelDrop = segment[0]&0x0c != 0
+			for i, active := range segment[2:6] {
+				if active != 0 {
+					sample.CliffPattern |= 1 << i
+				}
+			}
+			sample.ChargingState = segment[16]
+			sample.ChargeSources = segment[39]
+			sample.Mode = segment[40]
+			sample.Charge = binary.BigEndian.Uint16(segment[22:24])
+			sample.Capacity = binary.BigEndian.Uint16(segment[24:26])
+			sample.LeftEncoder = binary.BigEndian.Uint16(segment[52:54])
+			sample.RightEncoder = binary.BigEndian.Uint16(segment[54:56])
 		}
 		idx += size
 	}
 	sample.Timestamp = time.Now().UnixMilli()
-	return sample, seen&3 == 3
+	return sample, seenGroup
 }
