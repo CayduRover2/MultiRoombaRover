@@ -12,7 +12,7 @@ type helloMessage struct {
 	Media         any                       `json:"media"`
 	CameraServo   CameraServoConfig         `json:"cameraServo"`
 	Audio         AudioConfig               `json:"audio"`
-	Horn          HornConfig                `json:"horn"`
+	Speaker       SpeakerSettings           `json:"speaker"`
 	Headlight     GPIOToggleConfig          `json:"headlight"`
 	Laser         GPIOToggleConfig          `json:"laser"`
 	Peripherals   []RoverPeripheralMetadata `json:"peripherals,omitempty"`
@@ -36,6 +36,7 @@ type hostStatsMessage struct {
 
 type inboundMessage struct {
 	Type         string               `json:"type"`
+	Backoff      *bool                `json:"backoff,omitempty"`
 	ID           string               `json:"id"`
 	DriveDirect  *driveDirectPayload  `json:"driveDirect,omitempty"`
 	MotorPWM     *motorPWMPayload     `json:"motorPwm,omitempty"`
@@ -43,8 +44,7 @@ type inboundMessage struct {
 	SensorStream *sensorStreamPayload `json:"sensorStream,omitempty"`
 	Servo        *servoPayload        `json:"servo,omitempty"`
 	TTS          *ttsPayload          `json:"tts,omitempty"`
-	Horn         *hornPayload         `json:"horn,omitempty"`
-	AudioLevels  *audioLevelsPayload  `json:"audioLevels,omitempty"`
+	Speaker      *speakerPayload      `json:"speaker,omitempty"`
 	Headlight    *togglePayload       `json:"headlight,omitempty"`
 	Laser        *togglePayload       `json:"laser,omitempty"`
 	Peripheral   *peripheralPayload   `json:"peripheral,omitempty"`
@@ -73,24 +73,17 @@ type servoPayload struct {
 }
 
 type ttsPayload struct {
-	Text   string  `json:"text"`
-	Engine string  `json:"engine,omitempty"`
-	Voice  string  `json:"voice,omitempty"`
-	Pitch  float64 `json:"pitch,omitempty"`
-	Speed  float64 `json:"speed,omitempty"`
-	Speak  bool    `json:"speak,omitempty"`
+	Text            string         `json:"text"`
+	Engine          string         `json:"engine,omitempty"`
+	Options         map[string]any `json:"options,omitempty"`
+	Speak           bool           `json:"speak,omitempty"`
+	ServerGenerated bool           `json:"serverGenerated,omitempty"`
 }
 
-type hornPayload struct {
-	Action   string    `json:"action"`
-	Waveform string    `json:"waveform,omitempty"`
-	Freqs    []float64 `json:"freqs,omitempty"`
-}
-
-type audioLevelsPayload struct {
-	HornGain    *float64 `json:"hornGain,omitempty"`
-	TTSGain     *float64 `json:"ttsGain,omitempty"`
-	ForwardGain *float64 `json:"forwardGain,omitempty"`
+type speakerPayload struct {
+	Volume *int  `json:"volume,omitempty"`
+	Sync1  *bool `json:"sync1,omitempty"`
+	Sync2  *bool `json:"sync2,omitempty"`
 }
 
 type togglePayload struct {

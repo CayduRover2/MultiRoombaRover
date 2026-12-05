@@ -47,16 +47,17 @@ def convert(old, defaults, alsa, laptop, is_pi):
         if service and service not in known:
             raise ValueError(f'Custom service {service!r}: convert its command to a profile first')
     aiy = 'googlevoicehat' in alsa
-    for category in ('audioCapture', 'audioPlayback'):
-        if 'profile' not in media.get(category, {}):
-            result['media'][category]['profile'] = 'aiy' if aiy else 'alsa'
+    if 'profile' not in media.get('audioCapture', {}):
+        result['media']['audioCapture']['profile'] = 'aiy' if aiy else 'alsa'
+    if aiy and 'profile' not in media.get('audioPlayback', {}):
+        result['media']['audioPlayback']['profile'] = 'aiy'
     # Old URLs were overridden by the old daemon too; endpoints now derive from
     # name/serverUrl. Preserve a nonstandard RTSP port when it is unambiguous.
     ports = set()
-    for category, field in [('video', 'publishUrl'), ('audioCapture', 'publishUrl'), ('audioPlayback', 'forwardUrl')]:
+    for category, field in [('video', 'publishUrl'), ('audioCapture', 'publishUrl'), ('audioPlayback', 'forwardUrl'), ('tts', 'streamUrl')]:
         parsed = urlparse(media.get(category, {}).get(field, ''))
         if parsed.scheme == 'rtsp':
-            suffix = {'video': '', 'audioCapture': '-audio', 'audioPlayback': '-fwd'}[category]
+            suffix = {'video': '', 'audioCapture': '-audio', 'audioPlayback': '-fwd', 'tts': '-tts'}[category]
             expected_host = urlparse(result['serverUrl']).hostname
             if parsed.hostname != expected_host or parsed.path != '/' + result['name'] + suffix or parsed.query or parsed.username:
                 raise ValueError(f'Custom {category} RTSP URL requires a custom profile')
@@ -112,13 +113,14 @@ def main():
     parser.add_argument('--output', type=Path, help='write validated conversion only; do not alter host services')
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
+    repo = str(Path(__file__).resolve().parents[2])
     if args.alsa_config != Path('/etc/asound.conf') and not args.output:
         raise ValueError('--alsa-config overrides require --output (preview only)')
     source = args.source or next((p for p in (Path('/etc/roverd.json'), Path('/etc/roverd.yaml')) if p.exists()), None)
     if source is None:
         print('No existing rover configuration to migrate')
         return
-    current = subprocess.run([binary, '-config', str(source), '-check-config'], capture_output=True).returncode == 0
+    current = subprocess.run([binary, '-config', str(source), '-repo', repo, '-check-config'], capture_output=True).returncode == 0
     defaults = json.loads(run(binary, '-print-default-config'))
     alsa_path = args.alsa_config
     alsa = alsa_path.read_text() if alsa_path.exists() else ''
@@ -162,7 +164,7 @@ def main():
         candidate = Path(staging) / 'roverd.json'
         candidate.write_text(json.dumps(converted, indent=2) + '\n')
         os.chmod(candidate, 0o600)
-        run(binary, '-config', str(candidate), '-check-config')
+        run(binary, '-config', str(candidate), '-repo', repo, '-check-config')
         if args.output:
             shutil.copyfile(candidate, args.output)
             os.chmod(args.output, 0o600)
@@ -182,7 +184,7 @@ def main():
                 run('systemctl', 'stop', unit + '.service')
                 if unit != 'roverd':
                     run('systemctl', 'disable', unit + '.service')
-        for path in legacy + [Path('/etc/systemd/system/roverd.service.d'), Path('/opt/roverd/googletts')]:
+        for path in legacy + [Path('/etc/systemd/system/roverd.service.d')]:
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
             else:

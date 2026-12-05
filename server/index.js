@@ -52,12 +52,14 @@ require('./src/services/humanAlertButtonService');
 require('./src/services/embedHttpService');
 require('./src/services/logStreamService');
 require('./src/services/adminLogService');
+require('./src/services/networkHealth');
 require('./src/services/homeAssistantService');
 require('./src/services/idleService');
 require('./src/services/neatoService');
 require('./src/services/liftService');
-require('./src/services/audioLevelsService');
-require('./src/services/audioForwardService');
+require('./src/services/roverSpeakerService/admin');
+require('./src/services/roverSpeakerService/sources/mic');
+require('./src/services/roverSpeakerService/sources/files');
 require('./src/services/buttonBoxService');
 require('./src/services/barcodeScannerService');
 require('./src/services/barcodeGameService');
@@ -65,10 +67,6 @@ require('./src/services/kinectService');
 require('./src/services/balanceBoardService');
 require('./src/services/sessionService');
 require('./src/services/batteryManager');
-// Fleet reporting starts after the rover and battery services so its passive
-// subscriptions see fully decoded state without becoming an initialization
-// dependency of either control path.
-require('./src/services/fleetReportService');
 require('./src/services/roverLearningService');
 require('./src/services/replayEngineV2');
 // Replay delivery is a core service. It must subscribe before the optional

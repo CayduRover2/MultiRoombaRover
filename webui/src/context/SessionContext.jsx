@@ -3,6 +3,7 @@
 /* eslint-disable react-refresh/only-export-components */
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { immutableJSONPatch } from 'immutable-json-patch';
 import { useSocket } from './SocketContext.jsx';
 
 const INITIAL_STATE = {
@@ -154,7 +155,37 @@ export function SessionProvider({ children }) {
   }, [setState, socket]);
 
   useEffect(() => {
-    function handleSession(payload) {
+    let revision = null;
+    let awaitingSnapshot = false;
+    function resetBaseline() {
+      revision = null;
+      awaitingSnapshot = false;
+    }
+    function requestSnapshot() {
+      if (awaitingSnapshot) return;
+      awaitingSnapshot = true;
+      socket.emit('session:resync');
+    }
+    function handlePatch({ revision: nextRevision, operations }) {
+      if (awaitingSnapshot) return;
+      if (revision === null || nextRevision !== revision + 1) {
+        requestSnapshot();
+        return;
+      }
+      const previous = stateRef.current;
+      let session;
+      try {
+        session = immutableJSONPatch(previous.session, operations);
+      } catch {
+        requestSnapshot();
+        return;
+      }
+      revision = nextRevision;
+      setState({ session });
+    }
+    function handleSession(payload, nextRevision) {
+      revision = nextRevision;
+      awaitingSnapshot = false;
       setState((prev) => {
         const nextSession = shareUnchangedTree(prev.session, payload);
 
@@ -290,6 +321,10 @@ export function SessionProvider({ children }) {
       }));
     }
     socket.on('session:sync', handleSession);
+    socket.on('session:patch', handlePatch);
+    socket.on('disconnect', resetBaseline);
+    // A provider mounted on an already connected socket may have missed its snapshot.
+    if (socket.connected) requestSnapshot();
     socket.on('log:init', handleLogInit);
     socket.on('log:entry', handleLogEntry);
     socket.on('adminlog:init', handleAdminLogInit);
@@ -304,6 +339,8 @@ export function SessionProvider({ children }) {
     socket.on('session:roverRemovalNotice', handleRoverRemovalNotice);
     return () => {
       socket.off('session:sync', handleSession);
+      socket.off('session:patch', handlePatch);
+      socket.off('disconnect', resetBaseline);
       socket.off('log:init', handleLogInit);
       socket.off('log:entry', handleLogEntry);
       socket.off('adminlog:init', handleAdminLogInit);
@@ -322,8 +359,8 @@ export function SessionProvider({ children }) {
   const actions = useMemo(
     () => ({
       login: (username, password) => emitWithAck('auth:login', { username, password }),
-      identifySession: ({ cookieUserId, fingerprintId, nickname, audioAdjustments, overseerEnabled, identitySurface } = {}) =>
-        emitWithAck('session:identify', { cookieUserId, fingerprintId, nickname, audioAdjustments, overseerEnabled, identitySurface }),
+      identifySession: ({ cookieUserId, fingerprintId, nickname, overseerEnabled, identitySurface } = {}) =>
+        emitWithAck('session:identify', { cookieUserId, fingerprintId, nickname, overseerEnabled, identitySurface }),
       setRole: (role) => emitWithAck('session:setRole', { role }),
       requestControl: (roverId, options = {}) =>
         emitWithAck('session:requestControl', { roverId, ...options }),
@@ -378,17 +415,14 @@ export function SessionProvider({ children }) {
       // intent, then the server checks privileges and fans out the same fixed
       // update command to every currently connected rover.
       updateAllRovers: () => emitWithAck('command:updateAllRovers'),
-      playUploadedAudio: ({ roverId, name, mime, dataBase64 }) =>
-        emitWithAck('audio:uploadPlay', { roverId, name, mime, dataBase64 }),
-      stopUploadedAudio: (roverId) => emitWithAck('audio:uploadStop', { roverId }),
-      startMicWhip: (roverId) => emitWithAck('audio:micWhipStart', { roverId }),
-      readyMicWhip: (roverId) => emitWithAck('audio:micWhipReady', { roverId }),
-      stopMicWhip: (roverId) => emitWithAck('audio:micWhipStop', { roverId }),
-      setAudioLevels: (levels = {}) => emitWithAck('audioLevels:set', levels),
-      setPersonalAudioAdjustments: (adjustments = {}) =>
-        emitWithAck('audioLevels:setPersonalAdjustments', adjustments),
-      setPersonalAudioAdjustmentRange: (maxAdjustmentPercent) =>
-        emitWithAck('audioLevels:setPersonalAdjustmentRange', { maxAdjustmentPercent }),
+      playRoverFile: ({ roverId, name, mime, audio }) =>
+        emitWithAck('roverFile:play', { roverId, name, mime, audio }),
+      stopRoverFile: (roverId) => emitWithAck('roverFile:stop', { roverId }),
+      startRoverMic: (roverId) => emitWithAck('roverMic:start', { roverId }),
+      readyRoverMic: (roverId, token) => emitWithAck('roverMic:ready', { roverId, token }),
+      stopRoverMic: (roverId, token) => emitWithAck('roverMic:stop', { roverId, token }),
+      setSpeakerSourceGains: (gains) => emitWithAck('speaker:sourceGains', gains),
+      setSpeaker: (roverId, settings) => emitWithAck('speaker:set', { roverId, ...settings }),
       setPrivateSafety: (roverId, safety = {}) =>
         emitWithAck('session:privateSafety:set', { roverId, safety }),
       setOperatingMode: (operatingMode) => emitWithAck('session:setOperatingMode', { operatingMode }),

@@ -5,16 +5,13 @@ set -euo pipefail
 # Existing installations keep their identity; only fresh hosts need prompts.
 if [[ ! -f /etc/roverd.json && ! -f /etc/roverd.yaml ]]; then
   read -r -p 'Rover name: ' rover_name </dev/tty
-  read -r -p 'Server address (ws://host:port/rover or wss://host/rover): ' server_address </dev/tty
+  read -r -p 'Server address (ws://private-host:65037/rover): ' server_address </dev/tty
   [[ -n "$rover_name" && -n "$server_address" ]] || { echo 'Name and address are required' >&2; exit 1; }
   export ROVERD_INITIAL_NAME="$rover_name" ROVERD_INITIAL_SERVER="$server_address"
 fi
 apt-get update
 apt-get install -y git ca-certificates python3 python3-yaml
-# The old installer used /opt/roverd for speech assets, not a checkout.
 if [[ -d /opt/roverd && ! -e /opt/roverd/.git ]]; then
-  rm -rf -- /opt/roverd/googletts
-  # Refuse to erase unrelated contents in a directory that is not a checkout.
   rmdir /opt/roverd
 fi
 if [[ ! -e /opt/roverd ]]; then

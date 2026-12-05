@@ -2,6 +2,8 @@
 // Purpose: Implements browser playback utilities for WHEP/WebRTC media streams. Scope: Manages stream attach/detach, lifecycle cleanup, and error handling hooks.
 /* global Buffer */
 
+import { setVideoPeer } from './networkTelemetry.js';
+
 const RTC_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -45,6 +47,7 @@ export class WhepPlayer {
     this.pc = null;
     this.abortController = null;
     this.onStatus = onStatus;
+    this.onPageHide = () => this.releaseSession();
   }
 
   notify(status, detail) {
@@ -76,6 +79,7 @@ export class WhepPlayer {
     this.abortController = new AbortController();
     const pc = new RTCPeerConnection(RTC_CONFIG);
     this.pc = pc;
+    setVideoPeer(this.video, pc);
     const stream = new MediaStream();
     pc.ontrack = (event) => {
       event.streams[0]?.getTracks().forEach((mediaTrack) => stream.addTrack(mediaTrack));
@@ -130,6 +134,16 @@ export class WhepPlayer {
         const detail = body ? `: ${body.slice(0, 180)}` : '';
         throw new Error(`WHEP request failed: ${response.status}${detail}`);
       }
+      const location = response.headers.get('Location');
+      if (location) {
+        const session = new URL(location, response.url);
+        // Send the credential only to the signaling origin that issued it.
+        if (session.origin === new URL(this.url, window.location.href).origin) {
+          this.sessionUrl = session.href;
+          window.addEventListener('pagehide', this.onPageHide);
+          if (pc !== this.pc) { this.releaseSession(); return; }
+        }
+      }
       const answerSdp = await response.text();
       await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
       pc.getReceivers().forEach((receiver) => {
@@ -146,7 +160,16 @@ export class WhepPlayer {
     }
   }
 
+  releaseSession() {
+    window.removeEventListener('pagehide', this.onPageHide);
+    if (!this.sessionUrl) return;
+    const url = this.sessionUrl;
+    this.sessionUrl = null;
+    void fetch(url, { method: 'DELETE', headers: buildAuthHeader(this.token), keepalive: true }).catch(() => {});
+  }
+
   stop() {
+    this.releaseSession();
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;

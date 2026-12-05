@@ -12,8 +12,7 @@ import Tabs, { Tab, TabList, TabPanel, TabPanels } from '../Tabs/index.jsx';
 import SessionSnapshot from '../SessionSnapshot/index.jsx';
 import SocketLogPanel from '../SocketLogPanel/index.jsx';
 import CardFrame from '../CardFrame/index.jsx';
-import VolumeSettingsCard from '../VolumeSettingsCard/index.jsx';
-import KeyPill from '../vip/VipAudioUploadCard/KeyPill.jsx';
+import KeyPill from '../KeyPill.jsx';
 import { useHudMapSetting } from '../../hooks/useHudMapSetting.js';
 import { useSettingsNamespace } from '../../settings/index.js';
 import { useSocket } from '../../context/SocketContext.jsx';
@@ -465,9 +464,6 @@ export default function SettingsPanel() {
                 Lowers rover audio only while the main brush is running.
               </SettingHelp>
             </CardFrame>
-            {/* Volume is server-backed rather than cookie-backed: it changes what the
-                rover plays for everyone in the room, so the server owns the limits. */}
-            <VolumeSettingsCard />
             <CardFrame title="Connection" bodyClassName="space-y-1 p-1 text-sm">
               <SettingRow>
                 <span className="font-semibold text-white">Transport</span>
@@ -515,6 +511,8 @@ export default function SettingsPanel() {
                 ))}
               </div>
             </CardFrame>
+            <AuthPanel />
+            <AdminPanel />
             <CardFrame title="Sensor stream" bodyClassName="space-y-0.5 text-sm">
               <div className="flex gap-0.5">
                 {sensorButtons.map((btn) => (
@@ -531,9 +529,7 @@ export default function SettingsPanel() {
               </div>
               {!canControl && <p className="text-xs text-slate-500">Assign a rover to toggle streams.</p>}
             </CardFrame>
-            <AuthPanel />
             <OvercurrentLimiterPanel />
-            <AdminPanel />
             <SessionSnapshot />
             <SocketLogPanel />
           </div>

@@ -43,14 +43,13 @@ function buildMediaMtxConfig({ config, serverPort, snapshotWriterPath }) {
     pprof: false,
     pprofAddress: '127.0.0.1:9999',
 
-    /*
-      Rover publishers and readers always request TCP explicitly. Declaring only TCP here
-      also prevents MediaMTX from opening the separate RTP/RTCP UDP listeners, which are not
-      useful for this local-network deployment and performed poorly in the measured tests.
-    */
+    // The rover TTS listener uses UDP. The server publisher and other stock
+    // rover profiles still request TCP.
     rtsp: true,
     rtspAddress: ':8554',
-    rtspTransports: ['tcp'],
+    rtspTransports: ['tcp', 'udp'],
+    rtpAddress: ':8000',
+    rtcpAddress: ':8001',
     rtmp: false,
     hls: false,
 
@@ -82,6 +81,7 @@ function buildMediaMtxConfig({ config, serverPort, snapshotWriterPath }) {
       { action: 'pprof' },
     ],
     paths: {
+      '~(-speaker$|-speaker-mic-[a-f0-9-]{36}$)': { source: 'publisher' },
       '~^room-audio/': { source: 'publisher' },
       all: {
         source: 'publisher',

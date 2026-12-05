@@ -35,7 +35,6 @@ function createRosterLifecycle(deps) {
         ws: null,
         lastSensor: null,
         lastHostStats: null,
-        docked: null,
         lastBumpAt: null,
         drivers: new Set(),
         locked: false,
@@ -79,6 +78,7 @@ function createRosterLifecycle(deps) {
       record.privateOpen = true;
     }
     record.roverState = null;
+    record.batteryState = null;
     rovers.set(id, record);
     spectatorSockets.forEach((socketId) => {
       const sock = io.sockets.sockets.get(socketId);
@@ -103,6 +103,7 @@ function createRosterLifecycle(deps) {
     */
     require('../dockingService').disconnect(record);
     record.roverState = null;
+    record.batteryState = null;
     rovers.delete(id);
     removeRoverDrivers(id, record);
     stopDockGuard(id);
@@ -122,12 +123,12 @@ function createRosterLifecycle(deps) {
   }
 
   function sendPrivateToggleTTS(roverId, open, reason) {
-    const { issueCommand } = require('../commandService');
+    const { speakToRover } = require('../roverSpeakerService');
     let text = open ? 'Private rover is now open.' : 'Private rover is now closed.';
     if (!open && reason === 'auto_idle') text = 'Private rover closed due to inactivity.';
     else if (reason === 'button_hold') text = open ? 'Private rover opened locally.' : 'Private rover closed locally.';
     try {
-      issueCommand(roverId, { type: 'tts', tts: { text, speak: true } });
+      speakToRover(roverId, { text });
     } catch (err) {
       logger.warn('Private toggle TTS failed', { roverId, reason, error: err.message });
     }
@@ -229,7 +230,7 @@ function createRosterLifecycle(deps) {
       media: record.meta?.media,
       cameraServo: record.meta?.cameraServo,
       audio: record.meta?.audio,
-      horn: record.meta?.horn,
+      speaker: record.roverState?.speaker ?? record.meta?.speaker,
       // Generic peripheral metadata is already reduced by roverd to the fields
       // the browser needs: stable process-local IDs, display names, and ordered
       // controls. Preserve that order here instead of rebuilding the inventory,
@@ -238,6 +239,7 @@ function createRosterLifecycle(deps) {
       headlight: record.meta?.headlight,
       laser: record.meta?.laser,
       roverState: record.roverState,
+      docking: require('../dockingService').snapshot(record),
       locked: record.locked || (isPrivateRecord(record) && !isPrivateOpen(record)),
       lockReason: record.lockReason || (isPrivateRecord(record) && !isPrivateOpen(record) ? 'private' : null),
       needsHelp: Boolean(record.needsHelp),
@@ -276,9 +278,13 @@ function createRosterLifecycle(deps) {
   function setRoverState(roverId, state) {
     const record = rovers.get(roverId);
     if (!record || !state || typeof state !== 'object' || Array.isArray(state)) return;
-    if (!['headlightOn', 'laserOn'].every((key) => Object.hasOwn(state, key)
-      && (state[key] === null || typeof state[key] === 'boolean'))) return;
+    if (!require('../../helpers/roverState').validState(state)) return;
+    const previous = record.roverState;
     record.roverState = state;
+    record.batteryState = require('../../helpers/roverState').batteryView(state);
+    require('../dockingService').processState(record);
+    managerEvents.emit('state', { roverId, state, previous, record, batteryState: record.batteryState });
+    io.to(record.room).emit('roverState', { roverId, state });
     broadcastRoster();
     managerEvents.emit('rover', { roverId, action: 'roverState', record });
   }
